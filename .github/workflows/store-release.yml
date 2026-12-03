@@ -28,7 +28,7 @@ on:
       play_track:
         description: Google Play track, for apps on Play (production is a 100% rollout)
         type: choice
-        options: [production, beta, alpha, internal, "tv:production"]
+        options: [production, beta, alpha, internal, "tv:production", "tv:beta"]
         default: production
       submit:
         description: After uploading, submit for App Store review or hand to TestFlight groups
@@ -47,7 +47,7 @@ on:
         type: boolean
         default: false
       tv_build:
-        description: "The small TV-only build, with this build number: an APK with sideload, a bundle with play_track tv:production (empty = off)"
+        description: "The small TV-only build, with this build number: an APK with sideload, a bundle with play_track tv:production or tv:beta (empty = off)"
         type: string
         default: ""
 
@@ -77,15 +77,15 @@ jobs:
           exit 1
 
       - name: The TV build is a sideload or the TV track, alone
-        if: inputs.tv_build != '' && !(inputs.android && !inputs.ios && !inputs.mac && !inputs.shots && (inputs.sideload || inputs.play_track == 'tv:production'))
+        if: inputs.tv_build != '' && !(inputs.android && !inputs.ios && !inputs.mac && !inputs.shots && (inputs.sideload || startsWith(inputs.play_track, 'tv:')))
         run: |
-          echo "::error::tv_build needs android alone, with sideload or play_track tv:production"
+          echo "::error::tv_build needs android alone, with sideload or a tv: play_track"
           exit 1
 
       - name: The TV track takes only the TV build
-        if: inputs.play_track == 'tv:production' && inputs.tv_build == ''
+        if: startsWith(inputs.play_track, 'tv:') && inputs.tv_build == ''
         run: |
-          echo "::error::play_track tv:production needs tv_build"
+          echo "::error::a tv: play_track needs tv_build"
           exit 1
 
       - name: Mask
