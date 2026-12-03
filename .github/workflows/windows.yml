@@ -77,10 +77,24 @@ jobs:
         with:
           path: .w
 
+      # The Flutter release the checked-out source builds with: an app on Gradle 9 (AGP 9)
+      # needs 3.50.1; one still on Gradle 8 builds with 3.44.1, so an older ref still ships.
+      - name: Flutter version
+        id: flutterver
+        shell: bash
+        run: |
+          v=3.44.1
+          for w in "src/$CFG_ROOT/$CFG_DIR" "$CFG_ROOT/$CFG_DIR"; do
+            f="$w/android/gradle/wrapper/gradle-wrapper.properties"
+            if [ -f "$f" ]; then grep -q 'gradle-9\.' "$f" && v=3.50.1; break; fi
+          done
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Flutter $v"
+
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: 3.44.1
+          flutter-version: ${{ steps.flutterver.outputs.version }}
           cache: true
 
       - name: Resolve packages (lockfile only)
