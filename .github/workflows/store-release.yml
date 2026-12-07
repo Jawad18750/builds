@@ -407,7 +407,7 @@ jobs:
           if [ "$DEST" = play ]; then
             if [ -n "${TV_BUILD:-}" ]; then
               extra+=(--target lib/main_tv.dart --target-platform android-arm,android-arm64
-                --android-project-arg=tvOnly=true --android-project-arg=tvAbi=armeabi-v7a,arm64-v8a)
+                --android-project-arg=tvOnly=true --android-project-arg=tvAbi=armeabi-v7a+arm64-v8a)
             fi
             flutter build appbundle --release ${extra[@]+"${extra[@]}"}
             echo "artifact=$APP_DIR/build/app/outputs/bundle/release/app-release.aab" >> "$GITHUB_OUTPUT"
