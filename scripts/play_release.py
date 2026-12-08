@@ -75,8 +75,16 @@ try:
                 }],
             },
         ).execute()
-    edits.commit(packageName=package, editId=eid).execute()
-    print(f"{package} {version_name} ({code}) released on {track}")
+    try:
+        edits.commit(packageName=package, editId=eid).execute()
+        print(f"{package} {version_name} ({code}) released on {track}")
+    except Exception as e:
+        # After a rejection Play takes changes only when they are sent for review by hand:
+        # save them, and the owner presses «Send for review» in the Console.
+        if "changesNotSentForReview" not in str(e):
+            raise
+        edits.commit(packageName=package, editId=eid, changesNotSentForReview=True).execute()
+        print(f"{package} {version_name} ({code}) saved on {track}, NOT sent for review: send it in Play Console")
 except Exception:
     try:
         edits.delete(packageName=package, editId=eid).execute()
