@@ -413,7 +413,8 @@ jobs:
             echo "artifact=$APP_DIR/build/app/outputs/bundle/release/app-release.aab" >> "$GITHUB_OUTPUT"
           else
             if [ -n "${TV_BUILD:-}" ]; then
-              extra+=(--target lib/main_tv.dart --target-platform android-arm --android-project-arg=tvOnly=true)
+              extra+=(--target lib/main_tv.dart --target-platform android-arm,android-arm64
+                --android-project-arg=tvOnly=true --android-project-arg=tvAbi=armeabi-v7a+arm64-v8a)
             fi
             flutter build apk --release ${extra[@]+"${extra[@]}"}
             echo "artifact=$APP_DIR/build/app/outputs/flutter-apk/app-release.apk" >> "$GITHUB_OUTPUT"
@@ -465,7 +466,7 @@ jobs:
           done
           echo "TV bundle: $(stat -c %s "$ARTIFACT") bytes, two ABIs, 16 KB"
 
-      - name: The TV build is small, one ABI
+      - name: The TV build is small, two ARM ABIs
         if: env.TV_BUILD != '' && env.DEST != 'play'
         env:
           ARTIFACT: ${{ steps.build.outputs.artifact }}
@@ -474,7 +475,7 @@ jobs:
           size=$(stat -c %s "$ARTIFACT")
           [ "$size" -le 70000000 ] || { echo "::error::$size bytes, over 70 MB"; exit 1; }
           abis=$(unzip -Z1 "$ARTIFACT" | sed -n 's#^lib/\([^/]*\)/.*#\1#p' | sort -u)
-          [ "$abis" = armeabi-v7a ] || { echo "::error::not one 32-bit ABI"; exit 1; }
+          [ "$abis" = "$(printf 'arm64-v8a\narmeabi-v7a')" ] || { echo "::error::not the two ARM ABIs"; exit 1; }
           if unzip -Z1 "$ARTIFACT" | grep -E 'onnx|sherpa' > /dev/null; then echo "::error::the speech engine is in it"; exit 1; fi
           echo "TV build: $size bytes"
 
