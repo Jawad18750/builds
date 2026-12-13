@@ -140,6 +140,8 @@ jobs:
         env:
           # An SDK's app key, under the build variable the app configuration names (sdk_env); none when unset.
           SDK_KEY: ${{ secrets.E_SDK_KEY }}
+          # The app's bound content key, split into fresh shares at prebuild and never committed (none when unset).
+          MUKTH_CONTENT_PUB: ${{ secrets.E_CONTENT_PUB }}
         run: |
           if [ -n "$SDK_KEY" ] && [ -n "${CFG_SDK_ENV:-}" ]; then export "$CFG_SDK_ENV=$SDK_KEY"; fi
           npx expo prebuild --platform ios --no-install
