@@ -1,0 +1,286 @@
+name: android-e
+
+# An Expo (React Native) app as a release-signed APK and store bundle: prebuild, Gradle, then
+# checks of the signature, the version, the sealed data and the native features the release
+# depends on, and (optionally) a launch on an emulator. Nothing is uploaded anywhere but this
+# run's artifacts; the website APK and the store bundle are published elsewhere.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch or commit of the private repository'
+        default: 'main'
+      bundle:
+        description: 'Also build the store bundle (.aab) signed with the same key, as the artifact "aab"'
+        type: boolean
+        default: true
+      launch_check:
+        description: 'Start the APK on an emulator before accepting it'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-e
+  cancel-in-progress: false
+
+env:
+  EXPO_NO_TELEMETRY: "1"
+  ABIS: arm64-v8a,armeabi-v7a
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    outputs:
+      version: ${{ steps.describe.outputs.version }}
+    steps:
+      - name: Mask
+        env:
+          MASK: ${{ secrets.MASK_WORDS }}
+        run: printf '%s\n' "$MASK" | while IFS= read -r w; do [ -n "$w" ] && echo "::add-mask::$w"; done; true
+
+      - name: App
+        env:
+          CFG: ${{ secrets.E_ANDROID }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cfg = json.loads(os.environ["CFG"] or "{}")
+          if not cfg.get("dir"):
+              raise SystemExit("the app configuration secret is not set (setup)")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              for key, value in cfg.items():
+                  env.write("CFG_%s=%s\n" % (key.upper(), value))
+              env.write("APP_DIR=src/%s\n" % cfg["dir"])
+          PY
+
+      - name: Room on the disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost
+          df -h / | tail -1
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ secrets.E_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.E_REPO_KEY }}
+          persist-credentials: false
+          path: src
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/*/package-lock.json
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          add-job-summary: never
+
+      - name: Gradle within this machine's memory
+        run: |
+          mkdir -p ~/.gradle
+          {
+            echo "org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=256m -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8"
+            echo "org.gradle.workers.max=4"
+          } >> ~/.gradle/gradle.properties
+
+      - name: Install
+        working-directory: ${{ env.APP_DIR }}
+        run: npm ci --no-audit --no-fund
+
+      - name: Build-time keys
+        env:
+          SDK_KEY: ${{ secrets.E_SDK_KEY }}
+          CONTENT_KEY: ${{ secrets.E_CONTENT_PUB }}
+        run: |
+          set -euo pipefail
+          # The SDK's app key and the bound content key, under the variable names the app configuration gives
+          # (sdk_env, content_env); the prebuild and Gradle both read them. Required for a release.
+          test -n "$SDK_KEY" && test -n "${CFG_SDK_ENV:-}" || { echo "::error::the SDK key or its variable name is not set (setup)"; exit 1; }
+          test -n "$CONTENT_KEY" && test -n "${CFG_CONTENT_ENV:-}" || { echo "::error::the content key or its variable name is not set (setup)"; exit 1; }
+          echo "::add-mask::$SDK_KEY"
+          echo "::add-mask::$CONTENT_KEY"
+          {
+            echo "$CFG_SDK_ENV=$SDK_KEY"
+            echo "$CFG_CONTENT_ENV=$CONTENT_KEY"
+          } >> "$GITHUB_ENV"
+
+      - name: Generate the native project
+        working-directory: ${{ env.APP_DIR }}
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Signing key
+        env:
+          KEYSTORE: ${{ secrets.E_ANDROID_KEYSTORE_BASE64 }}
+          PROPS: ${{ secrets.E_ANDROID_KEY_PROPERTIES }}
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE" && test -n "$PROPS" || { echo "::error::the signing secrets are not set (setup)"; exit 1; }
+          while IFS= read -r line; do
+            case "$line" in *Password=*) echo "::add-mask::${line#*=}" ;; esac
+          done <<< "$PROPS"
+          printf '%s' "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+          { printf '%s\n' "$PROPS"; echo "storeFile=$RUNNER_TEMP/release.keystore"; } > key.properties
+          grep -q "${CFG_SIGNING_MARK:-withReleaseSigning}" app/build.gradle || { echo "::error::the release signing plugin did not run"; exit 1; }
+
+      - name: Build
+        working-directory: ${{ env.APP_DIR }}/android
+        run: ./gradlew assembleRelease -PreactNativeArchitectures="$ABIS" --stacktrace
+
+      - name: Check the signature
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/release/app-release.apk
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          pass=$(sed -n 's/^storePassword=//p' key.properties | tr -d '\r')
+          alias=$(sed -n 's/^keyAlias=//p' key.properties | tr -d '\r')
+          want=$(keytool -list -v -keystore "$RUNNER_TEMP/release.keystore" -storepass "$pass" -alias "$alias" 2>/dev/null |
+            sed -n 's/.*SHA256: *//p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')
+          got=$("$bt/apksigner" verify --print-certs "$apk" 2>/dev/null |
+            sed -n 's/.*certificate SHA-256 digest: *//p' | head -1)
+          test -n "$want" && [ "$want" = "$got" ] || { echo "::error::the APK is not signed with the release key"; exit 1; }
+          echo "signed with the release key"
+
+      - name: Describe and check
+        id: describe
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          apk="$RUNNER_TEMP/out/app-release.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$apk"
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          badge=$("$bt/aapt2" dump badging "$apk" | head -1)
+          name=$(sed -nE "s/.*versionName='([^']+)'.*/\1/p" <<<"$badge")
+          code=$(sed -nE "s/.*versionCode='([0-9]+)'.*/\1/p" <<<"$badge")
+          # The version the app configuration asks for, not one a stale native project kept.
+          want_name=$(node -p 'require("./app.json").expo.version')
+          want_code=$(node -p 'require("./app.json").expo.android.versionCode')
+          [ "$name" = "$want_name" ] && [ "$code" = "$want_code" ] ||
+            { echo "::error::the APK is $name ($code), the configuration says $want_name ($want_code)"; exit 1; }
+          # Every data file sealed (the app's own check).
+          if [ -n "${CFG_VERIFY:-}" ]; then node "$CFG_VERIFY" "$apk" | tail -2; fi
+          # Native features the release depends on: each marker must be in the compiled code (a patched module
+          # built from source, the SDK key compiled in). Counted, never printed.
+          dex=$(unzip -Z1 "$apk" | grep -E '^classes[0-9]*\.dex$')
+          for m in ${CFG_DEX_MARKERS:-}; do
+            n=$(for d in $dex; do unzip -p "$apk" "$d"; done | grep -a -c -- "$m" || true)
+            [ "$n" -gt 0 ] || { echo "::error::a required marker is missing from the compiled code"; exit 1; }
+          done
+          echo "native markers present"
+          sha=$(sha256sum "$apk" | cut -d' ' -f1)
+          size=$(stat -c %s "$apk")
+          printf '{"versionName":"%s","versionCode":%s,"sha256":"%s","size":%s}\n' "$name" "$code" "$sha" "$size" > "$RUNNER_TEMP/out/release.json"
+          echo "version=$name+$code" >> "$GITHUB_OUTPUT"
+          echo "version $name+$code, $((size / 1048576)) MB"
+
+      - name: Store bundle
+        if: inputs.bundle
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          set -euo pipefail
+          ./gradlew bundleRelease -PreactNativeArchitectures="$ABIS" --stacktrace
+          aab=app/build/outputs/bundle/release/app-release.aab
+          pass=$(sed -n 's/^storePassword=//p' key.properties | tr -d '\r')
+          alias=$(sed -n 's/^keyAlias=//p' key.properties | tr -d '\r')
+          want=$(keytool -list -v -keystore "$RUNNER_TEMP/release.keystore" -storepass "$pass" -alias "$alias" 2>/dev/null |
+            sed -n 's/.*SHA256: *//p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')
+          got=$(keytool -printcert -jarfile "$aab" 2>/dev/null | sed -n 's/.*SHA256: *//p' | head -1 | tr -d ':' | tr 'A-F' 'a-f')
+          test -n "$want" && [ "$want" = "$got" ] || { echo "::error::the bundle is not signed with the release key"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/aab"
+          cp "$aab" "$RUNNER_TEMP/aab/app-release.aab"
+          echo "bundle signed with the release key, $(( $(stat -c %s "$aab") / 1048576 )) MB"
+
+      - name: Clean up the key
+        if: always()
+        working-directory: ${{ env.APP_DIR }}
+        run: rm -f android/key.properties "$RUNNER_TEMP/release.keystore"
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.bundle
+        with:
+          name: aab
+          path: ${{ runner.temp }}/aab/
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 1
+
+  launch:
+    needs: build
+    if: inputs.launch_check
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Mask
+        env:
+          MASK: ${{ secrets.MASK_WORDS }}
+        run: printf '%s\n' "$MASK" | while IFS= read -r w; do [ -n "$w" ] && echo "::add-mask::$w"; done; true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+          path: apk
+
+      - name: Hardware acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Launch script
+        run: |
+          cat > "$RUNNER_TEMP/launch.sh" <<'SH'
+          set -uo pipefail
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          pkg=$("$bt/aapt2" dump badging apk/app-release.apk | sed -nE "s/^package: name='([^']+)'.*/\1/p")
+          echo "abis: $(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
+          adb install -r apk/app-release.apk || exit 1
+          adb logcat -c || true
+          adb shell monkey -p "$pkg" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+          sleep 60
+          mkdir -p screen
+          adb exec-out screencap -p > screen/launch.png || true
+          crashes=$(adb logcat -d -b crash 2>/dev/null)
+          if [ -z "$(adb shell pidof "$pkg" | tr -d '\r')" ] || grep -q 'FATAL EXCEPTION' <<<"$crashes"; then
+            echo "::error::the app is not running 60 seconds after launch"
+            printf '%s\n' "$crashes" | grep -vE '^-+ beginning of' | head -80
+            exit 1
+          fi
+          echo "still running 60 seconds after launch"
+          SH
+
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot
+          disable-animations: true
+          script: bash "$RUNNER_TEMP/launch.sh"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screen
+          path: screen/
+          if-no-files-found: ignore
+          retention-days: 1
