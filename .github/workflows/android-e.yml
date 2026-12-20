@@ -58,10 +58,16 @@ jobs:
               env.write("APP_DIR=src/%s\n" % cfg["dir"])
           PY
 
-      - name: Room on the disk
+      - name: Room on the disk, and swap
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost
           df -h / | tail -1
+          # The release build (native code for two chip types, a module built from source, R8) outgrew the runner's
+          # memory once and the runner was lost: a large swap file keeps it alive.
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /mnt/swapfile && sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile >/dev/null && sudo swapon /mnt/swapfile
+          free -h | sed -n '1,3p'
 
       - uses: actions/checkout@v5
         with:
@@ -90,8 +96,10 @@ jobs:
         run: |
           mkdir -p ~/.gradle
           {
-            echo "org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=256m -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8"
-            echo "org.gradle.workers.max=4"
+            echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=256m -Dfile.encoding=UTF-8"
+            echo "org.gradle.workers.max=2"
+            echo "org.gradle.parallel=false"
+            echo "kotlin.daemon.jvmargs=-Xmx2g"
           } >> ~/.gradle/gradle.properties
 
       - name: Install
