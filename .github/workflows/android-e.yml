@@ -110,6 +110,7 @@ jobs:
         env:
           SDK_KEY: ${{ secrets.E_SDK_KEY }}
           CONTENT_KEY: ${{ secrets.E_CONTENT_PUB }}
+          PACK_KEYS: ${{ secrets.E_PACK_KEYS }}
         run: |
           set -euo pipefail
           # The SDK's app key and the bound content key, under the variable names the app configuration gives
@@ -122,6 +123,11 @@ jobs:
             echo "$CFG_SDK_ENV=$SDK_KEY"
             echo "$CFG_CONTENT_ENV=$CONTENT_KEY"
           } >> "$GITHUB_ENV"
+          # The downloads' pack keys, wrapped into the native code at prebuild (none when unset).
+          if [ -n "${PACK_KEYS:-}" ]; then
+            echo "::add-mask::$PACK_KEYS"
+            echo "MUKTH_PACK_KEYS=$PACK_KEYS" >> "$GITHUB_ENV"
+          fi
 
       - name: Generate the native project
         working-directory: ${{ env.APP_DIR }}

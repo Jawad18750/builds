@@ -142,6 +142,8 @@ jobs:
           SDK_KEY: ${{ secrets.E_SDK_KEY }}
           # The app's bound content key, split into fresh shares at prebuild and never committed (none when unset).
           MUKTH_CONTENT_PUB: ${{ secrets.E_CONTENT_PUB }}
+          # The downloads' pack keys, wrapped into the native code at prebuild and never committed (none when unset).
+          MUKTH_PACK_KEYS: ${{ secrets.E_PACK_KEYS }}
         run: |
           if [ -n "$SDK_KEY" ] && [ -n "${CFG_SDK_ENV:-}" ]; then export "$CFG_SDK_ENV=$SDK_KEY"; fi
           npx expo prebuild --platform ios --no-install
