@@ -1,0 +1,49 @@
+name: checks
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch or commit of the private repository'
+        default: 'main'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [types, lint, t1, t2, t3]
+    steps:
+      - name: Mask
+        env:
+          MASK: ${{ secrets.MASK_WORDS }}
+        run: printf '%s\n' "$MASK" | while IFS= read -r w; do [ -n "$w" ] && echo "::add-mask::$w"; done; true
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.D_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.D_REPO_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        run: npm ci --no-audit --no-fund > /dev/null 2>&1
+      # Counts, files and codes only: these logs are public.
+      - name: Check
+        env:
+          PART: ${{ matrix.part }}
+          TZ: Africa/Tripoli
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          case "$PART" in
+            types) npx tsc --noEmit > out.txt 2>&1; code=$?; grep -oE "^[^ ]+\([0-9]+,[0-9]+\): error TS[0-9]+" out.txt | head -30 ;;
+            lint) npx eslint src packages --format json > out.json 2>/dev/null; code=$?; node -e 'const r=JSON.parse(require("fs").readFileSync("out.json"));for(const f of r)for(const m of f.messages)if(m.severity===2)console.log(f.filePath.split("/").slice(-4).join("/")+":"+m.line,m.ruleId)' | head -30 ;;
+            t*) npx vitest run --shard="${PART#t}/3" --reporter=json --outputFile=out.json > /dev/null 2>&1; code=$?; node -e 'const r=JSON.parse(require("fs").readFileSync("out.json"));console.log("passed",r.numPassedTests,"failed",r.numFailedTests);for(const f of r.testResults){const n=f.assertionResults.filter(a=>a.status==="failed").length;if(f.status==="failed")console.log(f.name.split("/").slice(-4).join("/"),n)}' ;;
+          esac
+          echo "exit $code"; exit $code
