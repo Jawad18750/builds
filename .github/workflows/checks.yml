@@ -41,6 +41,7 @@ jobs:
           TZ: Africa/Tripoli
           NODE_OPTIONS: --max-old-space-size=6144
         run: |
+          set +e
           case "$PART" in
             types) npx tsc --noEmit > out.txt 2>&1; code=$?; grep -oE "^[^ ]+\([0-9]+,[0-9]+\): error TS[0-9]+" out.txt | head -30 ;;
             lint) npx eslint src packages --format json > out.json 2>/dev/null; code=$?; node -e 'const r=JSON.parse(require("fs").readFileSync("out.json"));for(const f of r)for(const m of f.messages)if(m.severity===2)console.log(f.filePath.split("/").slice(-4).join("/")+":"+m.line,m.ruleId)' | head -30 ;;
