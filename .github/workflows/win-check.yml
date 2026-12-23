@@ -75,13 +75,6 @@ jobs:
         run: |
           $exe = Join-Path $env:RUNNER_TEMP 'e\node_modules\electron\dist\electron.exe'
           $log = Join-Path $env:RUNNER_TEMP 'log.txt'
-          $p = Start-Process $exe -ArgumentList @('apps\desktop\scripts\print-proof.cjs', "$env:RUNNER_TEMP\in", '"POS-80 test"', "$env:RUNNER_TEMP\out.prn", "$env:RUNNER_TEMP\pics") -PassThru -Wait -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+          $p = Start-Process $exe -ArgumentList @('apps\desktop\scripts\print-proof.cjs', "$env:RUNNER_TEMP\in", '"POS-80 test"', "$env:RUNNER_TEMP\out.prn") -PassThru -Wait -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
           Get-Content $log
           if ($p.ExitCode -ne 0) { Get-Content "$log.err" -Tail 20; throw "exit $($p.ExitCode)" }
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: pics-${{ matrix.engine }}-${{ matrix.arch }}
-          path: ${{ runner.temp }}/pics/*.png
-          retention-days: 1
