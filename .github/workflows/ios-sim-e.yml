@@ -1,0 +1,203 @@
+name: ios-sim-e
+
+# The app of ios-e built for the iOS Simulator, as a release: started on this machine's simulator as a first check, then
+# kept for a day as an encrypted archive for a longer look elsewhere. Nothing is signed for a device or uploaded to a store.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch or commit of the private repository'
+        default: 'main'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-sim-e
+  cancel-in-progress: false
+
+env:
+  LANG: en_US.UTF-8
+  LC_ALL: en_US.UTF-8
+  COCOAPODS_VERSION: "1.17.0"
+  EXPO_NO_TELEMETRY: "1"
+
+jobs:
+  sim:
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - name: Mask
+        env:
+          MASK: ${{ secrets.MASK_WORDS }}
+        run: printf '%s\n' "$MASK" | while IFS= read -r w; do [ -n "$w" ] && echo "::add-mask::$w"; done; true
+
+      - name: App
+        env:
+          CFG: ${{ secrets.E_IOS }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cfg = json.loads(os.environ["CFG"] or "{}")
+          if not cfg.get("bundle") or not cfg.get("team"):
+              raise SystemExit("the app configuration secret is not set (setup)")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              for key, value in cfg.items():
+                  env.write("CFG_%s=%s\n" % (key.upper(), value))
+              env.write("APP_DIR=src/%s\n" % cfg.get("dir", "."))
+          PY
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ secrets.E_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.E_REPO_KEY }}
+          persist-credentials: false
+          path: src
+
+      - name: Xcode
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app | grep -v -i beta | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/*/package-lock.json
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+
+      - name: CocoaPods
+        run: gem install cocoapods -v "$COCOAPODS_VERSION" --no-document && pod --version
+
+      - name: Install packages
+        working-directory: ${{ env.APP_DIR }}
+        run: npm ci --no-audit --no-fund
+
+      - name: Native project
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          MORE: ${{ secrets.E_ANDROID }}
+          SDK_KEY: ${{ secrets.E_SDK_KEY }}
+          CONTENT_KEY: ${{ secrets.E_CONTENT_PUB }}
+          PACK_KEYS: ${{ secrets.E_PACK_KEYS }}
+        run: |
+          # The build-time keys, under the variable names the app configuration gives.
+          name=$(python3 -c 'import json, os; print(json.loads(os.environ["MORE"] or "{}").get("content_env", ""))')
+          if [ -n "$SDK_KEY" ] && [ -n "${CFG_SDK_ENV:-}" ]; then export "$CFG_SDK_ENV=$SDK_KEY"; fi
+          if [ -n "$CONTENT_KEY" ] && [ -n "$name" ]; then export "$name=$CONTENT_KEY"; fi
+          if [ -n "$PACK_KEYS" ] && [ -n "$name" ]; then export "${name%%_*}_PACK_KEYS=$PACK_KEYS"; fi
+          npx expo prebuild --platform ios --no-install
+
+      - name: CocoaPods cache
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: pods-e-${{ hashFiles('src/*/package-lock.json') }}
+          restore-keys: pods-e-
+
+      - name: Prebuilt graphics libraries
+        working-directory: ${{ env.APP_DIR }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          root=node_modules/@shopify/react-native-skia
+          [ -d "$root" ] || exit 0
+          for platform in ios macos tvos; do
+            pkg="node_modules/react-native-skia-apple-$platform"
+            [ -d "$pkg/libs" ] || continue
+            rm -rf "$root/libs/$platform" && mkdir -p "$root/libs/$platform"
+            cp -R "$pkg"/libs/*.xcframework "$root/libs/$platform/"
+            node -p "require('./$pkg/package.json').version" > "$root/libs/$platform/.version"
+          done
+
+      - name: Pods
+        working-directory: ${{ env.APP_DIR }}/ios
+        timeout-minutes: 25
+        run: pod install
+
+      # Signed to run locally ("-"): without a signature the app has no Keychain, and its sealed data stays shut.
+      - name: Build
+        working-directory: ${{ env.APP_DIR }}/ios
+        run: |
+          set -o pipefail
+          scheme=$(basename "$(ls -d *.xcworkspace | head -1)" .xcworkspace)
+          xcodebuild build \
+            -workspace "$scheme.xcworkspace" \
+            -scheme "$scheme" \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$CFG_TEAM" \
+            COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf \
+            -quiet 2>&1 | { grep -v -E '^ld: warning|: warning: ' || true; }
+          app=$(ls -d "$RUNNER_TEMP"/dd/Build/Products/Release-iphonesimulator/*.app | head -1)
+          [ -f "$app/main.jsbundle" ] || { echo "::error::no JavaScript bundle in the app"; exit 1; }
+          echo "app=$app" >> "$GITHUB_ENV"
+          echo "built, $(du -sh "$app" | cut -f1)"
+
+      - name: Keep it, encrypted
+        env:
+          KEY: ${{ secrets.E_REPO_KEY }}
+        run: |
+          set -euo pipefail
+          pass=$(printf '%s' "$KEY" | tr -d '\r\n' | shasum -a 256 | cut -d' ' -f1)
+          echo "::add-mask::$pass"
+          mkdir -p "$RUNNER_TEMP/out"
+          tar -C "$(dirname "$app")" -cf - "$(basename "$app")" | gzip -6 |
+            PASS="$pass" openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -out "$RUNNER_TEMP/out/a"
+          ls -la "$RUNNER_TEMP/out" | tail -1 | awk '{print $5}'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sim
+          path: ${{ runner.temp }}/out/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Start it
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          id=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)["devices"]
+          found = [(r.split("iOS-")[-1].split("-"), x["udid"]) for r, l in d.items() if "iOS-" in r for x in l if x["name"].startswith("iPhone")]
+          print(max(found, key=lambda f: [int(n) for n in f[0]])[1])')
+          xcrun simctl boot "$id" && xcrun simctl bootstatus "$id" -b > /dev/null
+          xcrun simctl install "$id" "$app" || exit 1
+          pid=$(xcrun simctl launch "$id" "$CFG_BUNDLE" | awk '{print $NF}')
+          sleep 60
+          mkdir -p screen
+          xcrun simctl io "$id" screenshot screen/launch.png > /dev/null 2>&1 || true
+          if ! kill -0 "$pid" 2> /dev/null; then
+            echo "::error::the app is not running 60 seconds after launch"
+            r=$(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2> /dev/null | head -1)
+            [ -n "$r" ] && python3 - "$r" <<'PY'
+          import json, sys
+          t = open(sys.argv[1]).read().split("\n", 1)[1]
+          d = json.loads(t)
+          print(d.get("exception"), d.get("termination"), d.get("asi"))
+          th = d["threads"][d.get("faultingThread", 0)]
+          for f in th["frames"][:40]:
+              print(f.get("symbol") or hex(f.get("imageOffset", 0)), "·", d["usedImages"][f["imageIndex"]].get("name"))
+          PY
+            exit 1
+          fi
+          echo "still running 60 seconds after launch"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screen
+          path: screen/
+          if-no-files-found: ignore
+          retention-days: 1
