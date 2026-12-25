@@ -1,0 +1,107 @@
+name: look-e
+
+# The pages of the app that ios-sim-e has built, opened one after another on this machine's simulators by the project's own
+# script, a picture of each. The pictures are kept for a day, encrypted. Nothing is signed for a device or uploaded to a store.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: 'The ios-sim-e run whose app is used'
+        required: true
+      ref:
+        description: 'Branch or commit of the private repository (its script and its lists)'
+        default: 'main'
+      looks:
+        description: 'JSON list: the arguments of each look, one job to each'
+        default: '["pages.txt"]'
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  LANG: en_US.UTF-8
+  LC_ALL: en_US.UTF-8
+
+jobs:
+  look:
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        look: ${{ fromJSON(inputs.looks) }}
+    name: look ${{ strategy.job-index }}
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Mask
+        env:
+          MASK: ${{ secrets.MASK_WORDS }}
+        run: printf '%s\n' "$MASK" | while IFS= read -r w; do [ -n "$w" ] && echo "::add-mask::$w"; done; true
+
+      - name: App
+        env:
+          CFG: ${{ secrets.E_IOS }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cfg = json.loads(os.environ["CFG"] or "{}")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write("SCRIPTS=%s/scripts/simlook\n" % cfg.get("dir", "."))
+          PY
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ secrets.E_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.E_REPO_KEY }}
+          persist-credentials: false
+          path: src
+          sparse-checkout: ${{ env.SCRIPTS }}
+
+      - name: Xcode
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app | grep -v -i beta | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+
+      - run: gem install xcodeproj --no-document
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sim
+          path: ${{ runner.temp }}/in
+          run-id: ${{ inputs.run }}
+          github-token: ${{ github.token }}
+
+      - name: Look
+        env:
+          KEY: ${{ secrets.E_REPO_KEY }}
+          LOOK: ${{ matrix.look }}
+        run: |
+          set -euo pipefail
+          pass=$(printf '%s' "$KEY" | tr -d '\r\n' | shasum -a 256 | cut -d' ' -f1)
+          echo "::add-mask::$pass"
+          cd "$RUNNER_TEMP"
+          PASS="$pass" openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -in in/a | tar -xzf -
+          unset KEY
+          eval "set -- $LOOK"
+          result=0
+          bash "$GITHUB_WORKSPACE/src/$SCRIPTS/look.sh" --app "$(ls -d "$RUNNER_TEMP"/*.app | head -1)" --out "$RUNNER_TEMP/seen" "$@" || result=$?
+          mkdir -p out
+          tar -C seen -cf - . | gzip -1 | PASS="$pass" openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -out out/a
+          exit $result
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: look-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/out/
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 1
