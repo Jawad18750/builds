@@ -19,6 +19,9 @@ on:
         description: 'Pack the JavaScript of ref into the app first (its native half stays that of the run)'
         type: boolean
         default: false
+      mac:
+        description: 'The machine: macos-26, or macos-15 for simulators of iOS 18'
+        default: 'macos-26'
 
 permissions:
   contents: read
@@ -107,7 +110,7 @@ jobs:
       matrix:
         look: ${{ fromJSON(inputs.looks) }}
     name: look ${{ strategy.job-index }}
-    runs-on: macos-26
+    runs-on: ${{ inputs.mac }}
     timeout-minutes: 120
     steps:
       - name: Mask
