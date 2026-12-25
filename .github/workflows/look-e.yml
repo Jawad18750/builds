@@ -15,6 +15,10 @@ on:
       looks:
         description: 'JSON list: the arguments of each look, one job to each'
         default: '["pages.txt"]'
+      js:
+        description: 'Pack the JavaScript of ref into the app first (its native half stays that of the run)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,7 +29,77 @@ env:
   LC_ALL: en_US.UTF-8
 
 jobs:
+  js:
+    if: inputs.js
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Mask
+        env:
+          MASK: ${{ secrets.MASK_WORDS }}
+        run: printf '%s\n' "$MASK" | while IFS= read -r w; do [ -n "$w" ] && echo "::add-mask::$w"; done; true
+
+      - name: App
+        env:
+          CFG: ${{ secrets.E_IOS }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cfg = json.loads(os.environ["CFG"] or "{}")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write("APP_DIR=src/%s\n" % cfg.get("dir", "."))
+          PY
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ secrets.E_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.E_REPO_KEY }}
+          persist-credentials: false
+          path: src
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/*/package-lock.json
+
+      - name: Install packages
+        working-directory: ${{ env.APP_DIR }}
+        run: npm ci --no-audit --no-fund
+
+      - name: Pack
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          KEY: ${{ secrets.E_REPO_KEY }}
+          EXPO_NO_DOTENV: "1"
+          EXPO_NO_TELEMETRY: "1"
+          NODE_ENV: production
+        run: |
+          set -euo pipefail
+          pass=$(printf '%s' "$KEY" | tr -d '\r\n' | sha256sum | cut -d' ' -f1)
+          echo "::add-mask::$pass"
+          unset KEY
+          js="$RUNNER_TEMP/js"; mkdir -p "$js" "$RUNNER_TEMP/out"
+          entry=$(node -e "require('expo/scripts/resolveAppEntry')" "$PWD" ios absolute)
+          npx expo export:embed --platform ios --dev false --minify false --entry-file "$entry" \
+            --bundle-output "$js/index.js" --assets-dest "$js/res" > "$RUNNER_TEMP/pack.log" 2>&1 || { tail -5 "$RUNNER_TEMP/pack.log" | cut -c1-200; exit 1; }
+          node_modules/hermes-compiler/hermesc/linux64-bin/hermesc -w -emit-binary -max-diagnostic-width=80 -O -out "$js/main.jsbundle" "$js/index.js"
+          rm "$js/index.js"
+          tar -C "$js" -cf - . | gzip -6 | PASS="$pass" openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -out "$RUNNER_TEMP/out/a"
+          echo "packed, $(stat -c %s "$js/main.jsbundle") bytes"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: js
+          path: ${{ runner.temp }}/out/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
   look:
+    needs: js
+    if: ${{ !cancelled() && (needs.js.result == 'success' || needs.js.result == 'skipped') }}
     strategy:
       fail-fast: false
       max-parallel: 4
@@ -79,6 +153,12 @@ jobs:
           run-id: ${{ inputs.run }}
           github-token: ${{ github.token }}
 
+      - uses: actions/download-artifact@v4
+        if: inputs.js
+        with:
+          name: js
+          path: ${{ runner.temp }}/injs
+
       - name: Look
         env:
           KEY: ${{ secrets.E_REPO_KEY }}
@@ -90,9 +170,14 @@ jobs:
           cd "$RUNNER_TEMP"
           PASS="$pass" openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -in in/a | tar -xzf -
           unset KEY
+          js=()
+          if [ -f injs/a ]; then
+            mkdir -p js && PASS="$pass" openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -in injs/a | tar -xzf - -C js
+            js=(--js "$RUNNER_TEMP/js")
+          fi
           eval "set -- $LOOK"
           result=0
-          bash "$GITHUB_WORKSPACE/src/$SCRIPTS/look.sh" --app "$(ls -d "$RUNNER_TEMP"/*.app | head -1)" --out "$RUNNER_TEMP/seen" "$@" || result=$?
+          bash "$GITHUB_WORKSPACE/src/$SCRIPTS/look.sh" --app "$(ls -d "$RUNNER_TEMP"/*.app | head -1)" --out "$RUNNER_TEMP/seen" ${js[@]+"${js[@]}"} "$@" || result=$?
           mkdir -p out
           tar -C seen -cf - . | gzip -1 | PASS="$pass" openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -out out/a
           exit $result
