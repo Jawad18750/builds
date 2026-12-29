@@ -37,7 +37,7 @@ env:
 
 jobs:
   ios:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 180
     outputs:
       build: ${{ steps.number.outputs.build }}
@@ -85,7 +85,7 @@ jobs:
       - name: Xcode
         run: |
           ls -d /Applications/Xcode_2*.app | xargs -n1 basename | tr '\n' ' '; echo
-          xcode=$(ls -d /Applications/Xcode_26*.app | grep -v -i beta | sort -V | tail -1)
+          xcode=/Applications/Xcode_27.1.app # the version the app is built and tried with
           sudo xcode-select -s "$xcode"
           xcodebuild -version
 
@@ -150,6 +150,10 @@ jobs:
         run: |
           if [ -n "$SDK_KEY" ] && [ -n "${CFG_SDK_ENV:-}" ]; then export "$CFG_SDK_ENV=$SDK_KEY"; fi
           npx expo prebuild --platform ios --no-install
+          # What the project and its own pods are called, out of the public log.
+          for p in ios/*.xcodeproj modules/*/ios/*.podspec; do
+            n=$(basename "$p"); echo "::add-mask::${n%.*}"
+          done
 
       - name: CocoaPods cache
         uses: actions/cache@v4
