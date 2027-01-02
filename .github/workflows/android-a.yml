@@ -210,8 +210,14 @@ jobs:
       - name: Build
         working-directory: ${{ env.APP_DIR }}/android
         run: |
-          ./gradlew :app:bundleRelease :app:assembleRelease -PreactNativeArchitectures="$ABIS" \
-            -x lintVitalRelease -x lintVitalAnalyzeRelease -x lintVitalReportRelease --console=plain --quiet
+          build() {
+            ./gradlew "$@" -PreactNativeArchitectures="$ABIS" \
+              -x lintVitalRelease -x lintVitalAnalyzeRelease -x lintVitalReportRelease --console=plain --quiet
+          }
+          build :app:bundleRelease
+          # The APK is only to be opened below, on an emulator that translates phone code: the app's loader finds its
+          # libraries there when they are unpacked as it is installed, not where they lie in the package.
+          build :app:assembleRelease -Pexpo.useLegacyPackaging=true
           ./gradlew --stop > /dev/null
 
       - name: Check
