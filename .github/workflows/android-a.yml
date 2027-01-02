@@ -1,0 +1,283 @@
+name: android-a
+
+# An Expo (React Native) app of family A for Google Play: its content put in place, prebuild, the
+# content sealed under a key of this run's own and for the certificate the store signs with, a
+# bundle and an APK from the same sources, both checked (signature, version, no plain content, two
+# chip types, 16 KB pages), the APK opened on an emulator, and only then the bundle sent, as a
+# draft unless told otherwise. Nothing is kept as an artifact: this repository is public.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch or commit of the private repository'
+        default: 'main'
+      code:
+        description: 'Version code (empty = the one in the source)'
+        required: false
+      open_check:
+        description: 'Open the app on an emulator before accepting it'
+        type: boolean
+        default: true
+      deploy:
+        description: 'Send the bundle to Google Play (off = build, sign and check only)'
+        type: boolean
+        default: false
+      track:
+        description: 'Track'
+        type: choice
+        options: [internal, alpha, beta, production]
+        default: internal
+      draft:
+        description: 'Leave it as a draft, for the owner to release in the Console'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-a
+  cancel-in-progress: false
+
+env:
+  LANG: C.UTF-8
+  CI: "1"
+  EXPO_NO_TELEMETRY: "1"
+  ABIS: arm64-v8a,armeabi-v7a
+  AAB: android/app/build/outputs/bundle/release/app-release.aab
+  APK: android/app/build/outputs/apk/release/app-release.apk
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Mask
+        env:
+          MASK: ${{ secrets.MASK_WORDS }}
+        run: printf '%s\n' "$MASK" | while IFS= read -r w; do [ -n "$w" ] && echo "::add-mask::$w"; done; true
+
+      - name: App
+        env:
+          CFG: ${{ secrets.A_ANDROID }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cfg = json.loads(os.environ["CFG"] or "{}")
+          need = ["package", "root", "dir", "table", "suffix", "changelog", "content_label", "content_min", "android_cert", "look"]
+          if any(not cfg.get(k) for k in need):
+              raise SystemExit("the app configuration secret is not set (setup)")
+          plain = {k: v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for k, v in cfg.items()}
+          # Every step prints its variables in the public log: none of these is to be read there.
+          for v in [*plain.values(), *cfg["look"]]:
+              if len(v) > 3:
+                  print("::add-mask::" + v)
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              for key, value in plain.items():
+                  env.write("CFG_%s=%s\n" % (key.upper(), value))
+              env.write("APP_DIR=src/%s/%s\n" % (cfg["root"], cfg["dir"]))
+          PY
+
+      - name: Room on the disk, and swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
+          # Native code for two chip types and R8 outgrow the machine's memory: a large swap file keeps it alive.
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /mnt/swapfile && sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile >/dev/null && sudo swapon /mnt/swapfile
+          free -h | sed -n '1,3p'
+
+      - uses: actions/checkout@v5
+
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ secrets.A_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.PRIVATE_REPO_KEY }}
+          persist-credentials: false
+          path: src
+          sparse-checkout: |
+            ${{ env.CFG_ROOT }}/${{ env.CFG_DIR }}
+            ${{ env.CFG_ROOT }}/${{ env.CFG_TABLE }}/assets/data
+            ${{ env.CFG_ROOT }}/${{ env.CFG_TABLE }}/content
+            ${{ env.CFG_ROOT }}/changelogs
+          sparse-checkout-cone-mode: true
+
+      # Before the long build, not after it.
+      - name: Release notes
+        if: inputs.deploy
+        run: python3 scripts/release_notes.py "src/$CFG_ROOT/changelogs/$CFG_CHANGELOG.md" "$RUNNER_TEMP/notes"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ${{ env.APP_DIR }}/package-lock.json
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # No Gradle cache: what it would keep of this build could be read by others of this repository.
+      - name: Gradle within this machine's memory
+        run: |
+          mkdir -p ~/.gradle
+          {
+            echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=256m -Dfile.encoding=UTF-8"
+            echo "org.gradle.workers.max=3"
+            echo "org.gradle.parallel=false"
+            echo "org.gradle.caching=false"
+            echo "kotlin.compiler.execution.strategy=in-process"
+          } >> ~/.gradle/gradle.properties
+
+      - name: Install packages
+        working-directory: ${{ env.APP_DIR }}
+        run: npm ci --no-audit --no-fund
+
+      - name: Version
+        id: version
+        env:
+          WANTED: ${{ inputs.code }}
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          n="${WANTED:-$(node -p 'require("./app.json").expo.android.versionCode')}"
+          [[ "$n" =~ ^[0-9]+$ ]] || { echo "::error::no version code"; exit 1; }
+          node -e '
+            const fs = require("fs");
+            const d = JSON.parse(fs.readFileSync("app.json", "utf8"));
+            d.expo.android.versionCode = Number(process.argv[1]);
+            fs.writeFileSync("app.json", JSON.stringify(d, null, 2) + "\n");
+          ' "$n"
+          v=$(node -p 'require("./app.json").expo.version')
+          echo "code=$n" >> "$GITHUB_OUTPUT"
+          echo "name=$v" >> "$GITHUB_OUTPUT"
+          echo "version $v, code $n"
+
+      # The bundled packs and the app's own faces, which are not in git where the build reads them.
+      - name: Content in place
+        working-directory: ${{ env.APP_DIR }}
+        run: sh scripts/pack_assets.sh > /dev/null
+
+      - name: Native project
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          # What the app's own modules are called, out of the public log.
+          for m in modules/*/; do
+            n=$(basename "$m"); echo "::add-mask::$n"; echo "::add-mask::${n//-/}"
+          done
+          npx expo prebuild --platform android --no-install
+
+      - name: Signing key
+        env:
+          KEYSTORE: ${{ secrets[format('ANDROID_KEYSTORE_{0}_BASE64', env.CFG_SUFFIX)] }}
+          PROPS: ${{ secrets[format('ANDROID_KEY_PROPERTIES_{0}', env.CFG_SUFFIX)] }}
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE" && test -n "$PROPS" || { echo "::error::the signing secrets are not set (setup)"; exit 1; }
+          umask 077
+          printf '%s' "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/upload.jks"
+          { printf '%s\n' "$PROPS" | tr -d '\r' | grep -v '^storeFile='; echo "storeFile=$RUNNER_TEMP/upload.jks"; } > key.properties
+          grep -q 'release signing: android/key.properties' app/build.gradle || { echo "::error::the project does not sign its release"; exit 1; }
+          pass=$(sed -n 's/^storePassword=//p' key.properties)
+          alias=$(sed -n 's/^keyAlias=//p' key.properties)
+          cert=$(keytool -list -v -keystore "$RUNNER_TEMP/upload.jks" -storepass "$pass" -alias "$alias" 2>/dev/null |
+            sed -n 's/^.*SHA256: //p' | head -1 | tr -d ': ' | tr 'A-F' 'a-f')
+          [ "${#cert}" = 64 ] || { echo "::error::no upload certificate"; exit 1; }
+          echo "::add-mask::$cert"
+          echo "UPLOAD_CERT=$cert" >> "$GITHUB_ENV"
+          # The content opens only under the certificate the store signs with. Where that is this very key, the APK
+          # built here is the app as it will run, and can be opened before the bundle goes.
+          store=$(tr -d ': ' <<<"$CFG_ANDROID_CERT" | tr 'A-F' 'a-f')
+          if [ "$store" = "$cert" ]; then echo "OPENS=1" >> "$GITHUB_ENV"; echo "the store signs with the upload key"
+          else echo "the store signs with a key of its own: the app cannot be opened here"; fi
+
+      # Last before the build: every file of ours sealed, under a key id of this run's own.
+      - name: Seal the content
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          CONTENT_MASTER_KEY: ${{ secrets.A_CK }}
+        run: |
+          npx --no-install tsx scripts/content_seal.ts seal-assets --app . \
+            --key-id "rel.$CFG_CONTENT_LABEL.$GITHUB_RUN_NUMBER" --release --platform android \
+            --android-cert "$CFG_ANDROID_CERT" --table "../$CFG_TABLE"
+
+      - name: Build
+        working-directory: ${{ env.APP_DIR }}/android
+        run: |
+          ./gradlew :app:bundleRelease :app:assembleRelease -PreactNativeArchitectures="$ABIS" \
+            -x lintVitalRelease -x lintVitalAnalyzeRelease -x lintVitalReportRelease --console=plain --quiet
+          ./gradlew --stop > /dev/null
+
+      - name: Check
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+          CODE: ${{ steps.version.outputs.code }}
+        run: |
+          set -euo pipefail
+          bt=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 | sort -V | tail -1)
+          norm() { tr -d ': ' | tr 'A-F' 'a-f'; }
+          a=$(keytool -printcert -jarfile "$AAB" 2>/dev/null | sed -n 's/^.*SHA256: //p' | head -1 | norm)
+          b=$("$bt/apksigner" verify --print-certs "$APK" 2>/dev/null | sed -n 's/^.*certificate SHA-256 digest: //p' | head -1 | norm)
+          [ "$a" = "$UPLOAD_CERT" ] && [ "$b" = "$UPLOAD_CERT" ] || { echo "::error::not signed with the upload key"; exit 1; }
+          echo "both signed with the upload key"
+          "$bt/aapt2" dump badging "$APK" > "$RUNNER_TEMP/badging"
+          name=$(sed -nE "s/^package: .*versionName='([^']+)'.*/\1/p" "$RUNNER_TEMP/badging")
+          code=$(sed -nE "s/^package: .*versionCode='([0-9]+)'.*/\1/p" "$RUNNER_TEMP/badging")
+          [ "$name" = "$NAME" ] && [ "$code" = "$CODE" ] || { echo "::error::the build is $name ($code), expected $NAME ($CODE)"; exit 1; }
+          if grep -qE 'SYSTEM_ALERT_WINDOW|application-debuggable' "$RUNNER_TEMP/badging"; then echo "::error::a development build's manifest"; exit 1; fi
+          for f in "$AAB" "$APK"; do
+            npx --no-install tsx scripts/content_seal.ts verify-build "$f" --app . --min-sealed "$CFG_CONTENT_MIN" \
+              --key-id "rel.$CFG_CONTENT_LABEL.$GITHUB_RUN_NUMBER"
+          done
+          abis=$(unzip -Z1 "$AAB" | sed -n 's#^base/lib/\([^/]*\)/.*#\1#p' | sort -u | paste -sd, -)
+          [ "$abis" = "$ABIS" ] || { echo "::error::chip types: $abis"; exit 1; }
+          d=$(mktemp -d); unzip -q "$AAB" 'base/lib/arm64-v8a/*' -d "$d"
+          for so in "$d"/base/lib/arm64-v8a/*.so; do
+            for p in $(readelf -lW "$so" | awk '$1 == "LOAD" {print $NF}'); do
+              [ $((p)) -ge 16384 ] || { echo "::error::$(basename "$so") is not aligned for 16 KB pages"; exit 1; }
+            done
+          done
+          rm -rf "$d"
+          echo "version $name ($code), bundle $(( $(stat -c %s "$AAB") / 1048576 )) MB, two chip types, 16 KB pages"
+
+      - name: Hardware acceleration
+        if: inputs.open_check && env.OPENS == '1'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Open it
+        if: inputs.open_check && env.OPENS == '1'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot
+          disable-animations: true
+          script: python3 scripts/open_check.py "$APP_DIR/$APK" "$CFG_PACKAGE"
+
+      - name: Send to Google Play
+        if: inputs.deploy
+        env:
+          PLAY_JSON: ${{ secrets.PLAY_JSON }}
+          PLAY_STATUS: ${{ inputs.draft && 'draft' || 'completed' }}
+          TRACK: ${{ inputs.track }}
+          NAME: ${{ steps.version.outputs.name }}
+          CODE: ${{ steps.version.outputs.code }}
+        run: |
+          pip install --quiet google-api-python-client google-auth google-auth-httplib2
+          python3 scripts/play_release.py "$CFG_PACKAGE" "$APP_DIR/$AAB" "$TRACK" "$NAME" "$CODE" "$RUNNER_TEMP/notes/play.txt"
+
+      - name: Clean up the key
+        if: always()
+        run: rm -f "$APP_DIR/android/key.properties" "$RUNNER_TEMP/upload.jks"
