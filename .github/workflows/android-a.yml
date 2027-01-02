@@ -211,13 +211,13 @@ jobs:
         working-directory: ${{ env.APP_DIR }}/android
         run: |
           build() {
-            ./gradlew "$@" -PreactNativeArchitectures="$ABIS" \
+            ./gradlew "$1" -PreactNativeArchitectures="$2" \
               -x lintVitalRelease -x lintVitalAnalyzeRelease -x lintVitalReportRelease --console=plain --quiet
           }
-          build :app:bundleRelease
-          # The APK is only to be opened below, on an emulator that translates phone code: the app's loader finds its
-          # libraries there when they are unpacked as it is installed, not where they lie in the package.
-          build :app:assembleRelease -Pexpo.useLegacyPackaging=true
+          build :app:bundleRelease "$ABIS"
+          # The APK is only to be opened below, and is built for that emulator's own chip: translated, an app this size
+          # does not come up in time.
+          build :app:assembleRelease x86_64
           ./gradlew --stop > /dev/null
 
       - name: Check
@@ -263,6 +263,8 @@ jobs:
       - name: Open it
         if: inputs.open_check && env.OPENS == '1'
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          OPEN_CHECK_SCREEN: 720x1600@280
         with:
           api-level: 34
           target: google_apis
